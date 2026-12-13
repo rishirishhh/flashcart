@@ -1,0 +1,144 @@
+package messaging
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"strconv"
+	"time"
+
+	"flashcart/internal/events"
+	"flashcart/internal/orders"
+	"github.com/segmentio/kafka-go"
+)
+
+// EnsureTopic makes the local app runnable without manual Kafka CLI setup.
+func EnsureTopic(ctx context.Context, broker, topic string) error {
+	conn, err := kafka.DialContext(ctx, "tcp", broker)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	controller, err := conn.Controller()
+	if err != nil {
+		return err
+	}
+	admin, err := kafka.DialContext(ctx, "tcp", net.JoinHostPort(controller.Host, strconv.Itoa(controller.Port)))
+	if err != nil {
+		return err
+	}
+	defer admin.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = admin.SetDeadline(deadline)
+	}
+	err = admin.CreateTopics(kafka.TopicConfig{Topic: topic, NumPartitions: 3, ReplicationFactor: 1})
+	if errors.Is(err, kafka.TopicAlreadyExists) {
+		return nil
+	}
+	return err
+}
+
+func Publish(ctx context.Context, store *orders.Store, writer *kafka.Writer) error {
+	for ctx.Err() == nil {
+		if err := publishBatch(ctx, store, writer); err != nil && ctx.Err() == nil {
+			log.Printf("Publishing will retry: %v", err)
+		}
+		if !wait(ctx, 500*time.Millisecond) {
+			break
+		}
+	}
+	return nil
+}
+func publishBatch(ctx context.Context, store *orders.Store, writer *kafka.Writer) error {
+	batchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	batch, err := store.Unpublished(batchCtx)
+	cancel()
+	if err != nil {
+		return err
+	}
+	for _, event := range batch {
+		payload, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = writer.WriteMessages(sendCtx, kafka.Message{Key: []byte(event.Data.OrderID), Value: payload})
+		cancel()
+		if err != nil {
+			return err
+		}
+		saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = store.MarkPublished(saveCtx, event.Data.OrderID)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader) error {
+	for {
+		message, err := reader.FetchMessage(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("read order event: %w", err)
+		}
+		var event events.OrderPlaced
+		if err := json.Unmarshal(message.Value, &event); err != nil {
+			return fmt.Errorf("decode order event: %w", err)
+		}
+		if err := event.Validate(); err != nil {
+			return err
+		}
+		// Retry this record rather than reading ahead and committing past failed work.
+		for {
+			processCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err = store.Process(processCtx, event)
+			cancel()
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			log.Printf("Order %s will retry: %v", event.Data.OrderID, err)
+			if !wait(ctx, time.Second) {
+				return nil
+			}
+		}
+		for {
+			commitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err = reader.CommitMessages(commitCtx, message)
+			cancel()
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			log.Printf("Order checkpoint will retry: %v", err)
+			if !wait(ctx, time.Second) {
+				return nil
+			}
+		}
+	}
+}
+func wait(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

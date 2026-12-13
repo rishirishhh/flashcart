@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+scrape_configs:
+  - job_name: flashcart
+    static_configs:
+      - targets: ['api:8080']
+  - job_name: kafka
+    static_configs:
+      - targets: ['kafka-exporter:9308']
