@@ -6,7 +6,7 @@ Flashcart is a Go API where an order is accepted over HTTP, sent through Kafka, 
 
 ## Why I built this
 
-I like learning by building systems and writing the code that makes them work. For this project, I wanted to understand Kafka and PostgreSQL through situations that come up in real systems: concurrent requests, duplicate events, limited inventory, slow processing, and application crashes.
+I like learning by building systems and writing the code that makes them work. For this project, I wanted to understand Kafka and PostgreSQL through situations that come up in real systems: concurrent requests, duplicate events, limited inventory, slow processing, and process crashes.
 
 Reading that Kafka provides at-least-once delivery is useful. Writing a consumer, killing the application, seeing a message again, and checking whether inventory was deducted twice makes that behavior concrete.
 
@@ -51,7 +51,7 @@ flowchart LR
     API -->|Read current state| DB
 ```
 
-The HTTP server, publisher, and consumer run in **one Go application**. They have separate responsibilities without requiring separate application deployments for this learning project.
+The HTTP API, producer and consumer run as **three separate Go processes** in separate containers. Each owns its PostgreSQL pool. Only the two workers connect to Kafka. All three use the same database and order schema.
 
 | Component | Responsibility |
 | --- | --- |
@@ -91,6 +91,27 @@ docker compose down
 ```
 
 Named volumes preserve PostgreSQL data, Kafka data, and monitoring history across normal shutdowns.
+
+## See where work waits
+
+Open [Grafana](http://localhost:3000/d/flashcart). Stop the consumer and submit one order for an available keyboard.
+
+```bash
+docker compose stop consumer
+curl -i http://localhost:8080/orders -H 'Content-Type: application/json' -d '{"product_id":"keyboard","quantity":1}'
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group flashcart-inventory-v1
+```
+
+The API returns a pending order. Allow a few seconds for publication. The producer continues appending records while the consumer is offline. Look for higher lag on the partition that received the order. Before the group's first commit Kafka may show a missing checkpoint.
+
+```bash
+docker compose start consumer
+docker compose ps api producer consumer
+```
+
+Check the returned Location with GET. The consumer catches up and the order becomes reserved or rejected. To test the other boundary, stop the producer with `docker compose stop producer`, create another order, then use `docker compose start producer`. Watch unpublished orders accumulate in PostgreSQL while publication is stopped. These exercises use real local stock. For an isolated experiment use `python3 scripts/test_order_flow.py`.
+
+To try three consumer processes sharing the same three partitions, use `docker compose up -d --no-deps --scale consumer=3 consumer`. Change 3 to 1 to return to the default. Keep a single producer because it polls a shared backlog without claiming rows.
 
 ## Use the API
 
@@ -241,7 +262,7 @@ This is at-least-once event processing with idempotent business effects. It is n
 - Retries and replay are expected behaviors that the application must handle.
 - Consumer lag helps reveal work that is not yet covered by a committed checkpoint.
 
-The app currently has one consumer processing loop. Three partitions do not automatically create three parallel business-processing workers.
+Each consumer process has one processing loop. Three partitions do not automatically create three parallel business-processing workers.
 
 ### PostgreSQL
 
@@ -269,7 +290,7 @@ An out-of-stock rejection is also different from a server error. The first can b
 | An order ID is reused with different details | Explicit conflict | Reservation integration tests |
 | An order requests more stock than exists | Rejected order; no leftover reservation | Order lifecycle and API flow tests |
 | Saving final order status fails | Stock deduction rolls back | Database test injects a failing constraint |
-| The app is killed with pending work | Work completes after restart | End-to-end test blocks a temporary reservation table, accepts work, kills the app, then restarts it |
+| The consumer is killed with pending work | Work completes after restart | End-to-end test blocks a temporary reservation table, accepts work, kills and restarts only the consumer |
 | A rejected event is replayed after restocking | The final rejection remains unchanged | Order lifecycle integration test |
 | Requests arrive faster than processing | Backlog becomes visible and drains | Load test plus Grafana |
 
@@ -363,12 +384,15 @@ Full HTTP → Kafka → PostgreSQL flow:
 python3 scripts/test_order_flow.py
 ```
 
-The integration tests require the local dependencies to be running. They use temporary schemas; the full-flow test also creates a temporary topic, group, and app process. Those resources are cleaned up afterward. Unlike the load test, this test does not retain its test orders for the dashboard.
+The integration tests require the local dependencies to be running. They use temporary schemas; the full-flow test also creates a temporary topic, group, and three processes. Those resources are cleaned up afterward. Unlike the load test, this test does not retain its test orders for the dashboard.
 
 ## Repository guide
 
 ```text
-cmd/api/main.go                  Application startup, resources, and shutdown
+cmd/api/main.go                  HTTP server and schema setup
+cmd/producer/main.go             PostgreSQL backlog to Kafka
+cmd/consumer/main.go             Kafka to inventory and order status
+internal/app/app.go              Per-process pool and signal handling
 internal/api/handler.go          HTTP routes and JSON responses
 internal/events/order.go         Event contract and validation
 internal/orders/store.go         Order persistence and lifecycle transaction
@@ -388,12 +412,12 @@ Start reading at the HTTP handler, follow `Create()` into order persistence, the
 To run Go directly on your host:
 
 ```bash
-docker compose stop api
+docker compose stop api producer consumer
 docker compose up -d postgres kafka
 go run ./cmd/api
 ```
 
-Local defaults work without environment variables. The app supports these overrides:
+Once the API has prepared the database, start `go run ./cmd/producer` and `go run ./cmd/consumer` in separate terminals. Local defaults work without environment variables. The app supports these overrides:
 
 | Variable | Local default |
 | --- | --- |
@@ -410,12 +434,12 @@ The provisioned Prometheus configuration targets the Compose API service. For th
 This is a local learning system. Its current boundaries are intentional:
 
 - One Kafka broker and replication factor one; broker failover has not been demonstrated.
-- One consumer processing loop; large-scale consumer parallelism is not implemented.
+- One consumer by default. Throughput with multiple replicas still needs measurement.
 - Each POST creates a new order. HTTP idempotency keys are not implemented, even though Kafka replay is safe for existing orders.
 - One product per order; no multi-product checkout, payment, cancellation, or reservation expiry.
 - Infrastructure credentials and anonymous Grafana viewing are configured for localhost development.
-- Malformed events stop the consumer/app; processing errors retry the current record. There is no dead-letter queue or complete poison-message policy yet.
-- Startup requires PostgreSQL and Kafka. Durably pending work survives interruption, but availability during every dependency failure is not guaranteed.
+- Malformed events stop the consumer process; processing errors retry the current record. There is no dead-letter queue or complete poison-message policy yet.
+- The API needs PostgreSQL at startup. Both workers also require Kafka. Durably pending work survives interruption, but availability during every dependency failure is not guaranteed.
 - Order counts are queried for dashboard metrics; that approach should be revisited as retained data grows.
 
 The next scenarios I want to explore are multiple consumer instances and rebalances, skewed traffic and hot partitions, deliberate dependency outages, schema evolution, and safe replay into another projection. Each should start with a concrete question, a small implementation, and a test that makes the behavior visible.

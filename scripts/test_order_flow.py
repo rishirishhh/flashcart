@@ -1,4 +1,4 @@
-"""Exercise the single-app API with isolated Kafka and PostgreSQL test data."""
+"""Exercise the API, producer and consumer with isolated Kafka and PostgreSQL test data."""
 import concurrent.futures
 import json
 import os
@@ -37,8 +37,7 @@ def main():
     schema_created = False
     with tempfile.TemporaryDirectory(prefix='flashcart-api-') as directory:
         tmp = Path(directory)
-        binary = tmp / 'api'
-        run(['go', 'build', '-o', str(binary), './cmd/api'])
+        run(['go', 'build', '-o', str(tmp) + '/', './cmd/api', './cmd/producer', './cmd/consumer'])
         try:
             sql(f'CREATE SCHEMA {NAME}')
             schema_created = True
@@ -63,14 +62,16 @@ def main():
                     assert response.status == expected, (response.status, result)
                     return result
 
-            def start(label):
+            def start(role, label):
                 log_path = tmp / (label + '.log')
                 with log_path.open('w') as log:
-                    proc = subprocess.Popen([str(binary)], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+                    proc = subprocess.Popen([str(tmp / role)], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
                 processes.append(proc)
                 for _ in range(300):
                     if proc.poll() is not None:
                         raise AssertionError(log_path.read_text())
+                    if role != 'api':
+                        return proc
                     try:
                         request('GET', '/health')
                         return proc
@@ -94,12 +95,25 @@ def main():
             def stock():
                 return request('GET', '/inventory')['items'][0]['available']
 
-            proc = start('first')
+            api = start('api', 'api')
             assert stock() == 100
             request('POST', '/orders', {'product_id': 'keyboard', 'quantity': 0}, 400)
             request('POST', '/orders', {'product_id': 'missing', 'quantity': 1}, 404)
             request('GET', '/orders/missing', expected=404)
             first = post(2)
+            assert request('GET', '/orders/' + first)['status'] == 'pending'
+            assert sql(f'SELECT count(*) FROM {NAME}.orders WHERE published_at IS NULL') == '1'
+            producer = start('producer', 'producer')
+            for _ in range(100):
+                if sql(f'SELECT count(*) FROM {NAME}.orders WHERE published_at IS NOT NULL') == '1':
+                    break
+                time.sleep(.2)
+            else:
+                raise AssertionError((tmp / 'producer.log').read_text())
+            assert request('GET', '/orders/' + first)['status'] == 'pending'
+            assert stock() == 100
+            print('PASS: API accepted work alone and producer published while consumer was offline.', flush=True)
+            proc = start('consumer', 'consumer')
             assert final(first)['status'] == 'reserved'
             assert stock() == 98
             rejected = post(200)
@@ -114,7 +128,7 @@ def main():
             time.sleep(2)
             assert stock() == 98
 
-            # Block only the temporary reservation table, accept an order, and kill the app.
+            # Block only the temporary reservation table, accept an order, and kill only the consumer.
             lock_log = tmp / 'lock.log'
             with lock_log.open('w') as log:
                 locker = subprocess.Popen(DOCKER + ['postgres', 'psql', '-U', 'flashcart', '-d', 'flashcart', '-v', 'ON_ERROR_STOP=1', '-At'],
@@ -135,11 +149,12 @@ def main():
             locker.stdin.flush()
             locker.wait(timeout=15)
             locker = None
-            proc = start('restarted')
+            assert api.poll() is None and producer.poll() is None
+            proc = start('consumer', 'restarted')
             assert final(pending)['status'] == 'reserved'
             assert stock() == 97
             assert request('GET', '/orders/' + rejected)['status'] == 'rejected'
-            print('PASS: duplicate delivery is safe; pending and final orders survive app restart.', flush=True)
+            print('PASS: duplicate delivery is safe; pending and final orders survive consumer restart.', flush=True)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
                 ids = list(executor.map(post, [4] * 30))
@@ -148,9 +163,10 @@ def main():
             assert sum(o['status'] == 'rejected' for o in outcomes) == 6
             assert stock() == 1
             print('PASS: 30 concurrent orders competed for 97 units without overselling.', flush=True)
-            proc.terminate()
-            proc.wait(timeout=30)
-            assert proc.returncode == 0
+            for worker in (proc, producer, api):
+                worker.terminate()
+                worker.wait(timeout=30)
+                assert worker.returncode == 0
         finally:
             if locker is not None and locker.poll() is None:
                 locker.communicate('ROLLBACK;\n\\q\n', timeout=20)
