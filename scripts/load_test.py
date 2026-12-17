@@ -39,7 +39,20 @@ def main():
 
     with urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5) as response:
         assert response.status == 200
-    sql(f"INSERT INTO inventory(product_id,available) VALUES ('{product}',{args.stock})")
+    sql(f"""BEGIN;
+        CREATE TEMP TABLE completed_load_products ON COMMIT DROP AS
+        SELECT product_id FROM inventory AS i
+        WHERE i.product_id ~ '^loadtest_[0-9a-f]{{12}}$'
+          AND NOT EXISTS (
+              SELECT 1 FROM orders AS o
+              WHERE o.product_id = i.product_id
+                AND (o.status = 'pending' OR o.published_at IS NULL)
+          );
+        DELETE FROM reservations WHERE product_id IN (SELECT product_id FROM completed_load_products);
+        DELETE FROM orders WHERE product_id IN (SELECT product_id FROM completed_load_products);
+        DELETE FROM inventory WHERE product_id IN (SELECT product_id FROM completed_load_products);
+        INSERT INTO inventory(product_id,available) VALUES ('{product}',{args.stock});
+        COMMIT;""")
     print(f'Product: {product}; {args.stock} units; {args.orders} orders; up to {args.users} concurrent clients.', flush=True)
     print('Watch http://localhost:3000/d/flashcart while this runs.', flush=True)
     body = json.dumps({'product_id': product, 'quantity': 1}).encode()
@@ -109,7 +122,7 @@ def main():
     path = results/(product+'.json')
     path.write_text(json.dumps(report, indent=2)+'\n')
     print(json.dumps(report, indent=2), flush=True)
-    print(f'Report: {path}\nTest data retained for Grafana; existing products were not modified.', flush=True)
+    print(f'Report: {path}\nThis run remains visible in Grafana until cleanup on a later run.', flush=True)
     if not passed:
         raise SystemExit(1)
 
