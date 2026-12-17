@@ -12,6 +12,7 @@ import (
 
 	"flashcart/internal/events"
 	"flashcart/internal/orders"
+
 	"github.com/segmentio/kafka-go"
 )
 
@@ -46,41 +47,64 @@ func EnsureTopic(ctx context.Context, broker, topic string) error {
 
 func Publish(ctx context.Context, store *orders.Store, writer *kafka.Writer) error {
 	for ctx.Err() == nil {
-		if err := publishBatch(ctx, store, writer); err != nil && ctx.Err() == nil {
+		published, err := publishBatch(ctx, store, writer)
+
+		if err != nil && ctx.Err() == nil {
 			log.Printf("Publishing will retry: %v", err)
 		}
+
+		if published && err == nil {
+			continue
+		}
+
 		if !wait(ctx, 500*time.Millisecond) {
 			break
 		}
 	}
+
 	return nil
 }
-func publishBatch(ctx context.Context, store *orders.Store, writer *kafka.Writer) error {
+
+func publishBatch(ctx context.Context, store *orders.Store, writer *kafka.Writer) (bool, error) {
 	batchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	batch, err := store.Unpublished(batchCtx)
 	cancel()
+
 	if err != nil {
-		return err
+		return false, err
 	}
+
+	if len(batch) == 0 {
+		return false, nil
+	}
+
 	for _, event := range batch {
 		payload, err := json.Marshal(event)
 		if err != nil {
-			return err
+			return false, err
 		}
+
 		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err = writer.WriteMessages(sendCtx, kafka.Message{Key: []byte(event.Data.OrderID), Value: payload})
+		err = writer.WriteMessages(sendCtx, kafka.Message{
+			Key:   []byte(event.Data.OrderID),
+			Value: payload,
+		})
 		cancel()
+
 		if err != nil {
-			return err
+			return false, err
 		}
+
 		saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err = store.MarkPublished(saveCtx, event.Data.OrderID)
 		cancel()
+
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+
+	return true, nil
 }
 
 func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader) error {
