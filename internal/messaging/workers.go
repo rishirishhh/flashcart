@@ -78,30 +78,35 @@ func publishBatch(ctx context.Context, store *orders.Store, writer *kafka.Writer
 		return false, nil
 	}
 
+	messages := make([]kafka.Message, 0, len(batch))
+	orderIDs := make([]string, 0, len(batch))
 	for _, event := range batch {
 		payload, err := json.Marshal(event)
 		if err != nil {
 			return false, err
 		}
 
-		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err = writer.WriteMessages(sendCtx, kafka.Message{
+		messages = append(messages, kafka.Message{
 			Key:   []byte(event.Data.OrderID),
 			Value: payload,
 		})
-		cancel()
 
-		if err != nil {
-			return false, err
-		}
+		orderIDs = append(orderIDs, string(event.Data.OrderID))
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err = writer.WriteMessages(sendCtx, messages...)
+	cancel()
 
-		saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = store.MarkPublished(saveCtx, event.Data.OrderID)
-		cancel()
+	if err != nil {
+		return false, nil
+	}
 
-		if err != nil {
-			return false, err
-		}
+	saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err = store.MarkBulkPublished(saveCtx, orderIDs)
+	cancel()
+
+	if err != nil {
+		return false, err
 	}
 
 	return true, nil

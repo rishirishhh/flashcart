@@ -8,6 +8,7 @@ import (
 	"flashcart/internal/app"
 	"flashcart/internal/messaging"
 	"flashcart/internal/orders"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
 )
@@ -28,7 +29,7 @@ func run(ctx context.Context, pool *pgxpool.Pool) error {
 	defer transport.CloseIdleConnections()
 	writer := &kafka.Writer{
 		Addr: kafka.TCP(broker), Topic: topic, Balancer: &kafka.Hash{}, RequiredAcks: kafka.RequireAll,
-		BatchSize: 1, MaxAttempts: 1, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, Transport: transport,
+		BatchSize: 100, BatchTimeout: 5 * time.Millisecond, MaxAttempts: 1, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, Transport: transport,
 	}
 	defer writer.Close()
 	log.Printf("Publishing pending orders to %s", topic)

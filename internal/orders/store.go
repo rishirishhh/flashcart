@@ -10,6 +10,7 @@ import (
 
 	"flashcart/internal/events"
 	"flashcart/internal/inventory"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -90,7 +91,7 @@ func (s *Store) Inventory(ctx context.Context) ([]Item, error) {
 
 func (s *Store) Unpublished(ctx context.Context) ([]events.OrderPlaced, error) {
 	rows, err := s.pool.Query(ctx, `SELECT event_id,order_id,product_id,quantity,created_at
- FROM orders WHERE published_at IS NULL AND status='pending' ORDER BY created_at LIMIT 100`)
+ FROM orders WHERE published_at IS NULL ORDER BY created_at LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +109,15 @@ func (s *Store) Unpublished(ctx context.Context) ([]events.OrderPlaced, error) {
 
 func (s *Store) MarkPublished(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE orders SET published_at=now() WHERE order_id=$1 AND published_at IS NULL`, id)
+	return err
+}
+
+func (s *Store) MarkBulkPublished(ctx context.Context, orderIds []string) error {
+	if len(orderIds) == 0 {
+		return nil
+	}
+
+	_, err := s.pool.Exec(ctx, `UPDATE orders SET published_at = NOW() WHERE order_id = ANY($1::text[]) AND published_at IS NULL`, orderIds)
 	return err
 }
 
