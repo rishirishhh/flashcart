@@ -10,5 +10,6 @@ CREATE TABLE IF NOT EXISTS orders (
     published_at TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS orders_awaiting_publish ON orders (created_at)
-WHERE published_at IS NULL AND status = 'pending';
+CREATE INDEX IF NOT EXISTS orders_awaiting_publish
+ON orders (created_at)
+WHERE published_at IS NULL;

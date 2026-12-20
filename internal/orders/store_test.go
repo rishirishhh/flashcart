@@ -87,19 +87,50 @@ func TestOrderLifecycle(t *testing.T) {
 	if _, err := pool.Exec(ctx, `ALTER TABLE orders DROP CONSTRAINT test_failure`); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
-		if err := store.Process(ctx, batch[0]); err != nil {
-			t.Fatal(err)
-		}
+	if err := store.Process(ctx, batch[0]); err != nil {
+		t.Fatal(err)
 	}
 	order, err := store.Get(ctx, first.ID)
 	if err != nil || order.Status != "reserved" {
 		t.Fatalf("%v %v", order, err)
 	}
-	items, _ = store.Inventory(ctx)
+	items, err = store.Inventory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if items[0].Available != 98 {
 		t.Fatal(items)
 	}
+
+	// The consumer finished before the producer could record Kafka's acknowledgment.
+	retryBatch, err := store.Unpublished(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(retryBatch) != 1 || retryBatch[0].Data.OrderID != first.ID || retryBatch[0].EventID != batch[0].EventID {
+		t.Fatalf("expected the original event for order %s, got %v", first.ID, retryBatch)
+	}
+	if err := store.Process(ctx, retryBatch[0]); err != nil {
+		t.Fatal(err)
+	}
+	items, err = store.Inventory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if items[0].Available != 98 {
+		t.Fatalf("stock after replay = %d, want 98", items[0].Available)
+	}
+	if err := store.MarkBulkPublished(ctx, []string{first.ID}); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := store.Unpublished(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected no unpublished orders after acknowledgment, got %v", remaining)
+	}
+
 	second, err := store.Create(ctx, "keyboard", 200)
 	if err != nil {
 		t.Fatal(err)

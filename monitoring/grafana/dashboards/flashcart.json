@@ -606,7 +606,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Persisted pending orders whose Kafka publication is not yet recorded.",
+      "description": "Orders awaiting a recorded Kafka acknowledgment, including completed orders that need a publication retry.",
       "targets": [
         {
           "refId": "A",

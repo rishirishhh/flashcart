@@ -91,7 +91,7 @@ type databaseCollector struct {
 func newDatabaseCollector(pool *pgxpool.Pool) *databaseCollector {
 	return &databaseCollector{pool: pool,
 		orders:      prometheus.NewDesc("flashcart_orders", "Persisted orders by current status.", []string{"status"}, nil),
-		unpublished: prometheus.NewDesc("flashcart_unpublished_orders", "Pending orders awaiting publication to Kafka.", nil, nil),
+		unpublished: prometheus.NewDesc("flashcart_unpublished_orders", "Orders without a recorded Kafka publication acknowledgment.", nil, nil),
 		stock:       prometheus.NewDesc("flashcart_inventory_available", "Units available per product.", []string{"product_id"}, nil),
 		up:          prometheus.NewDesc("flashcart_database_metrics_up", "Whether the database metrics snapshot succeeded.", nil, nil),
 	}
@@ -106,7 +106,12 @@ func (c *databaseCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var pending, reserved, rejected, unpublished float64
-	err := c.pool.QueryRow(ctx, `SELECT count(*) FILTER(WHERE status='pending'),count(*) FILTER(WHERE status='reserved'),count(*) FILTER(WHERE status='rejected'),count(*) FILTER(WHERE status='pending' AND published_at IS NULL) FROM orders`).Scan(&pending, &reserved, &rejected, &unpublished)
+	err := c.pool.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE status = 'pending'),
+		count(*) FILTER (WHERE status = 'reserved'),
+		count(*) FILTER (WHERE status = 'rejected'),
+		count(*) FILTER (WHERE published_at IS NULL)
+		FROM orders`).Scan(&pending, &reserved, &rejected, &unpublished)
 	if err != nil {
 		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
 		return

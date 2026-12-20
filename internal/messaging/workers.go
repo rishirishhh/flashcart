@@ -91,14 +91,15 @@ func publishBatch(ctx context.Context, store *orders.Store, writer *kafka.Writer
 			Value: payload,
 		})
 
-		orderIDs = append(orderIDs, string(event.Data.OrderID))
+		orderIDs = append(orderIDs, event.Data.OrderID)
 	}
+
 	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err = writer.WriteMessages(sendCtx, messages...)
 	cancel()
 
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 
 	saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)

@@ -42,7 +42,7 @@ pending → reserved
 flowchart LR
     Client[Client / load generator] -->|POST /orders| API[Go HTTP API]
     API -->|Save pending order| DB[(PostgreSQL)]
-    DB -->|Unpublished pending orders| Publisher[Background publisher]
+    DB -->|Orders awaiting publication| Publisher[Background publisher]
     Publisher -->|order.placed| Kafka[(Kafka)]
     Kafka --> Consumer[Background consumer]
     Consumer -->|Reserve stock and save final status| DB
@@ -58,7 +58,7 @@ The HTTP API, producer and consumer run as **three separate Go processes** in se
 | Go API | Validate requests, persist pending orders, return order status and inventory |
 | PostgreSQL | Store orders, available inventory, reservations, and publication progress |
 | Kafka | Store order events and track consumer-group progress |
-| Background publisher | Publish saved pending orders and retry unsuccessful publication |
+| Background publisher | Publish saved orders and retry until PostgreSQL records the Kafka acknowledgment |
 | Background consumer | Process events, finalize orders, and commit Kafka progress |
 | Prometheus | Collect application and Kafka metrics |
 | Kafka Exporter | Expose Kafka offsets and consumer lag |
@@ -204,7 +204,7 @@ The saved row is the durable record of accepted work. A restart does not depend 
 
 ### 2. Publish from the saved backlog
 
-The publisher looks for pending orders whose `published_at` field is empty. It creates an `order.placed` event and uses the order ID as the Kafka message key.
+The publisher selects orders where `published_at IS NULL`, even if the consumer has already reserved or rejected them. It uses the original event ID for every retry and the order ID as the Kafka message key.
 
 After Kafka acknowledges the write, it records publication in PostgreSQL. Failed attempts are retried.
 
