@@ -31,6 +31,17 @@ def kafka(tool, *args, **kwargs):
                          '--bootstrap-server', 'localhost:9092', *args], **kwargs)
 
 
+def wait_for_metric(base, name, minimum):
+    for _ in range(60):
+        with urllib.request.urlopen(base + '/metrics', timeout=5) as response:
+            samples = response.read().decode().splitlines()
+        for line in samples:
+            if line.startswith(name + ' ') and float(line.split()[1]) >= minimum:
+                return
+        time.sleep(.1)
+    raise AssertionError(f'{name} did not reach {minimum}')
+
+
 def main():
     before = sql('SELECT * FROM public.inventory ORDER BY product_id; SELECT * FROM public.reservations ORDER BY order_id;')
     processes, locker = [], None
@@ -41,9 +52,11 @@ def main():
         try:
             sql(f'CREATE SCHEMA {NAME}')
             schema_created = True
-            with socket.socket() as sock:
+            with socket.socket() as sock, socket.socket() as metrics_sock:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
+                metrics_sock.bind(('127.0.0.1', 0))
+                consumer_addr = f'127.0.0.1:{metrics_sock.getsockname()[1]}'
             base = f'http://127.0.0.1:{port}'
             env = dict(os.environ, HTTP_ADDR=f'127.0.0.1:{port}', KAFKA_BROKER='localhost:9092', KAFKA_TOPIC=NAME,
                        KAFKA_GROUP=NAME,
@@ -65,7 +78,10 @@ def main():
             def start(role, label):
                 log_path = tmp / (label + '.log')
                 with log_path.open('w') as log:
-                    proc = subprocess.Popen([str(tmp / role)], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+                    role_env = env
+                    if role == 'consumer':
+                        role_env = dict(env, CONSUMER_METRICS_ADDR=consumer_addr, PGAPPNAME='flashcart-consumer')
+                    proc = subprocess.Popen([str(tmp / role)], cwd=ROOT, env=role_env, stdout=log, stderr=subprocess.STDOUT)
                 processes.append(proc)
                 for _ in range(300):
                     if proc.poll() is not None:
@@ -125,7 +141,9 @@ def main():
             event = json.loads(sql(f"SELECT json_build_object('event_id',event_id,'event_type','order.placed','schema_version',1,'occurred_at',created_at,'data',json_build_object('order_id',order_id,'product_id',product_id,'quantity',quantity)) FROM {NAME}.orders WHERE order_id='{first}'"))
             kafka('kafka-console-producer.sh', '--topic', NAME, '--property', 'parse.key=true', '--property', 'key.separator=:',
                   input=first + ':' + json.dumps(event) + '\n')
-            time.sleep(2)
+            # The replay must reach the consumer before we check for duplicate deductions.
+            for metric in ('messages_total', 'processing_duration_seconds_count', 'commit_duration_seconds_count'):
+                wait_for_metric('http://' + consumer_addr, 'flashcart_consumer_' + metric, 3)
             assert stock() == 98
 
             # Block only the temporary reservation table, accept an order, and kill only the consumer.
@@ -143,6 +161,9 @@ def main():
                 raise AssertionError(lock_log.read_text())
             pending = post(1)
             assert request('GET', '/orders/' + pending)['status'] == 'pending'
+            wait_for_metric(base, 'flashcart_postgres_consumer_lock_waiters', 1)
+            wait_for_metric(base, 'flashcart_postgres_consumer_oldest_lock_wait_seconds', .01)
+            print('PASS: consumer metrics recorded the replay and an active PostgreSQL lock wait.', flush=True)
             proc.kill()
             proc.wait(timeout=5)
             locker.stdin.write('ROLLBACK;\n\\q\n')

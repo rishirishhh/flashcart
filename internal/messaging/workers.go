@@ -12,6 +12,7 @@ import (
 
 	"flashcart/internal/events"
 	"flashcart/internal/orders"
+	"flashcart/internal/telemetry"
 
 	"github.com/segmentio/kafka-go"
 )
@@ -113,7 +114,7 @@ func publishBatch(ctx context.Context, store *orders.Store, writer *kafka.Writer
 	return true, nil
 }
 
-func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader) error {
+func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader, metrics *telemetry.ConsumerMetrics) error {
 	for {
 		message, err := reader.FetchMessage(ctx)
 		if err != nil {
@@ -132,7 +133,9 @@ func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader) err
 		// Retry this record rather than reading ahead and committing past failed work.
 		for {
 			processCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			start := time.Now()
 			err = store.Process(processCtx, event)
+			metrics.ProcessingDuration.Observe(time.Since(start).Seconds())
 			cancel()
 			if err == nil {
 				break
@@ -144,12 +147,16 @@ func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader) err
 			if !wait(ctx, time.Second) {
 				return nil
 			}
+			metrics.ProcessingRetries.Inc()
 		}
 		for {
 			commitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			start := time.Now()
 			err = reader.CommitMessages(commitCtx, message)
+			metrics.CommitDuration.Observe(time.Since(start).Seconds())
 			cancel()
 			if err == nil {
+				metrics.MessagesTotal.Inc()
 				break
 			}
 			if ctx.Err() != nil {
@@ -159,6 +166,7 @@ func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader) err
 			if !wait(ctx, time.Second) {
 				return nil
 			}
+			metrics.CommitRetries.Inc()
 		}
 	}
 }

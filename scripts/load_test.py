@@ -1,5 +1,5 @@
-"""Local closed-loop load test: distinct product, real API, live Grafana metrics.
-No new Python packages are required. Test orders remain available in the dashboard.
+"""Local closed-loop load test with round-robin orders and live Grafana metrics.
+Every run clears all Flashcart orders, reservations and inventory, including manual data.
 """
 import argparse
 from collections import Counter
@@ -21,43 +21,56 @@ def percentile(values, fraction):
     return round(values[max(0, math.ceil(len(values) * fraction) - 1)], 2) if values else None
 
 
+def distribute(total, products):
+    # Round-robin requests give the first few products one extra order.
+    share, extra = divmod(total, len(products))
+    return {product: share + (i < extra) for i, product in enumerate(products)}
+
+
+def check_product(outcome, stock, orders):
+    reserved = min(stock, orders)
+    return (outcome['persisted'] == orders and outcome['pending'] == 0
+            and outcome['reserved'] == outcome['reservation_rows'] == outcome['reserved_units'] == reserved
+            and outcome['rejected'] == orders - reserved
+            and outcome['available'] == stock - reserved)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--orders', type=int, default=1000)
     parser.add_argument('--users', type=int, default=50, help='maximum concurrent clients, each making one request at a time')
-    parser.add_argument('--stock', type=int, default=100)
+    parser.add_argument('--stock', type=int, default=100, help='total units shared across all products')
+    parser.add_argument('--products', type=int, default=1, help='number of products to distribute orders across (default: 1)')
     parser.add_argument('--timeout', type=int, default=180, help='seconds to wait for final order decisions')
     args = parser.parse_args()
-    if min(args.orders, args.users, args.stock, args.timeout) < 1 or args.stock > 2147483647:
+    if min(args.orders, args.users, args.stock, args.products, args.timeout) < 1 or args.stock > 2147483647:
         parser.error('counts/timeouts must be positive and stock must fit a PostgreSQL INTEGER')
-    product = 'loadtest_' + uuid.uuid4().hex[:12]
+    products = ['loadtest_' + uuid.uuid4().hex[:12] for _ in range(args.products)]
+    stock = distribute(args.stock, products)
+    demand = distribute(args.orders, products)
+    seed_values = ','.join(f"('{product}',{units})" for product, units in stock.items())
+    product_ids = ','.join(f"'{product}'" for product in products)
 
     def sql(query):
         return subprocess.run(['docker', 'compose', 'exec', '-T', 'postgres', 'psql', '-U', 'flashcart', '-d', 'flashcart',
-                               '-v', 'ON_ERROR_STOP=1', '-At', '-c', query], cwd=ROOT, text=True,
+                               '-v', 'ON_ERROR_STOP=1', '-qAt'], cwd=ROOT, input=query, text=True,
                               capture_output=True, check=True, timeout=15).stdout.strip()
 
     with urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5) as response:
         assert response.status == 200
+    print('Resetting all Flashcart orders, reservations and inventory before seeding this run.', flush=True)
+    # Reset and seed atomically so a failed insert rolls back the reset too.
     sql(f"""BEGIN;
-        CREATE TEMP TABLE completed_load_products ON COMMIT DROP AS
-        SELECT product_id FROM inventory AS i
-        WHERE i.product_id ~ '^loadtest_[0-9a-f]{{12}}$'
-          AND NOT EXISTS (
-              SELECT 1 FROM orders AS o
-              WHERE o.product_id = i.product_id
-                AND (o.status = 'pending' OR o.published_at IS NULL)
-          );
-        DELETE FROM reservations WHERE product_id IN (SELECT product_id FROM completed_load_products);
-        DELETE FROM orders WHERE product_id IN (SELECT product_id FROM completed_load_products);
-        DELETE FROM inventory WHERE product_id IN (SELECT product_id FROM completed_load_products);
-        INSERT INTO inventory(product_id,available) VALUES ('{product}',{args.stock});
+        TRUNCATE TABLE reservations, orders, inventory RESTART IDENTITY;
+        INSERT INTO inventory(product_id,available) VALUES {seed_values};
         COMMIT;""")
-    print(f'Product: {product}; {args.stock} units; {args.orders} orders; up to {args.users} concurrent clients.', flush=True)
+    label = f'Product: {products[0]}' if args.products == 1 else f'Products: {args.products}'
+    print(f'{label}; {args.stock} total units; {args.orders} orders; up to {args.users} concurrent clients.', flush=True)
     print('Watch http://localhost:3000/d/flashcart while this runs.', flush=True)
-    body = json.dumps({'product_id': product, 'quantity': 1}).encode()
+    bodies = [json.dumps({'product_id': product, 'quantity': 1}).encode() for product in products]
 
-    def submit(_):
+    def submit(i):
+        body = bodies[i % len(bodies)]
         start = time.perf_counter()
         request = urllib.request.Request('http://127.0.0.1:8080/orders', data=body,
                                          headers={'Content-Type': 'application/json'}, method='POST')
@@ -81,20 +94,36 @@ def main():
     print(f'HTTP submission finished in {submission_seconds:.2f}s: {dict(statuses)}', flush=True)
 
     def snapshot():
-        # All values come from the dedicated product, including requests whose HTTP response was lost.
-        query = f"""SELECT json_build_object(
-          'persisted',count(*),'pending',count(*) FILTER(WHERE status='pending'),
-          'reserved',count(*) FILTER(WHERE status='reserved'),'rejected',count(*) FILTER(WHERE status='rejected'),
-          'available',(SELECT available FROM inventory WHERE product_id='{product}'),
-          'reservation_rows',(SELECT count(*) FROM reservations WHERE product_id='{product}'),
-          'reserved_units',(SELECT coalesce(sum(quantity),0) FROM reservations WHERE product_id='{product}')
-        ) FROM orders WHERE product_id='{product}'"""
-        return json.loads(sql(query))
+        # Aggregate separately so joining orders and reservations cannot multiply counts.
+        query = f"""WITH inventory_run AS (
+            SELECT product_id, available FROM inventory WHERE product_id IN ({product_ids})
+        ), decisions AS (
+            SELECT product_id, count(*) AS persisted,
+                   count(*) FILTER (WHERE status='pending') AS pending,
+                   count(*) FILTER (WHERE status='reserved') AS reserved,
+                   count(*) FILTER (WHERE status='rejected') AS rejected
+            FROM orders JOIN inventory_run USING (product_id) GROUP BY product_id
+        ), allocations AS (
+            SELECT product_id, count(*) AS reservation_rows, sum(quantity) AS reserved_units
+            FROM reservations JOIN inventory_run USING (product_id) GROUP BY product_id
+        )
+        SELECT json_object_agg(product_id, json_build_object(
+            'persisted', coalesce(persisted, 0), 'pending', coalesce(pending, 0),
+            'reserved', coalesce(reserved, 0), 'rejected', coalesce(rejected, 0),
+            'available', available, 'reservation_rows', coalesce(reservation_rows, 0),
+            'reserved_units', coalesce(reserved_units, 0)
+        )) FROM inventory_run
+        LEFT JOIN decisions USING (product_id) LEFT JOIN allocations USING (product_id);"""
+        outcomes = json.loads(sql(query))
+        if not outcomes or outcomes.keys() != stock.keys():
+            raise RuntimeError('Test inventory changed during the run. Run one load test at a time.')
+        return outcomes
 
     deadline = time.perf_counter()+args.timeout
     last = None
     while True:
-        state = snapshot()
+        by_product = snapshot()
+        state = {key: sum(row[key] for row in by_product.values()) for key in by_product[products[0]]}
         if state != last:
             print(f"Processing: pending={state['pending']} reserved={state['reserved']} rejected={state['rejected']} stock={state['available']}", flush=True)
             last = state
@@ -103,26 +132,31 @@ def main():
         time.sleep(1)
     total_seconds = time.perf_counter()-started
     latency = [elapsed for status, elapsed, _ in responses if status == 202]
-    passed = (statuses.get('202', 0) == args.orders and state['persisted'] == args.orders
-              and state['pending'] == 0 and state['available'] >= 0
-              and state['reserved'] == min(args.stock, args.orders)
-              and state['reserved'] == state['reservation_rows'] == state['reserved_units']
-              and state['available'] + state['reserved_units'] == args.stock
-              and state['reserved'] + state['rejected'] == args.orders)
-    report = {'product_id': product, 'requested_orders': args.orders, 'concurrent_clients': args.users,
+    failed_products = [p for p in products if not check_product(by_product[p], stock[p], demand[p])]
+    passed = statuses.get('202', 0) == args.orders and not failed_products
+    decisions = state['reserved'] + state['rejected']
+    report = {'products': args.products, 'initial_stock': args.stock,
+              'requested_orders': args.orders, 'concurrent_clients': args.users,
               'http_statuses': dict(statuses), 'submission_seconds': round(submission_seconds, 2),
               'accepted_requests_per_second': round(statuses.get('202', 0)/submission_seconds, 2),
+              'decisions_per_second': round(decisions/total_seconds, 2),
               'successful_post_latency_ms': {'p50': percentile(latency, .5), 'p95': percentile(latency, .95), 'p99': percentile(latency, .99)},
               'all_decisions_observed_after_seconds': round(total_seconds, 2) if state['pending'] == 0 else None,
               'post_submission_drain_seconds': round(total_seconds-submission_seconds, 2),
-              'outcomes': state, 'passed': passed,
+              'outcomes': state, 'failed_products': failed_products, 'passed': passed,
               'notes': 'Local Python closed-loop clients on the same host; not unique logged-in users or a production capacity estimate. Completion is polled every second.'}
+    if args.products == 1:
+        report['product_id'] = products[0]
     results = ROOT/'load-results'
     results.mkdir(exist_ok=True)
-    path = results/(product+'.json')
-    path.write_text(json.dumps(report, indent=2)+'\n')
+    suffix = f'_{args.products}products' if args.products > 1 else ''
+    path = results / f'{products[0]}{suffix}.json'
     print(json.dumps(report, indent=2), flush=True)
-    print(f'Report: {path}\nThis run remains visible in Grafana until cleanup on a later run.', flush=True)
+    report['per_product'] = {
+        p: {'initial_stock': stock[p], 'requested_orders': demand[p], **by_product[p]} for p in products
+    }
+    path.write_text(json.dumps(report, indent=2)+'\n')
+    print(f'Report: {path}\nThe next run will clear all Flashcart data in PostgreSQL.', flush=True)
     if not passed:
         raise SystemExit(1)
 

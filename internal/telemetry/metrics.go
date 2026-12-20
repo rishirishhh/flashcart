@@ -86,14 +86,17 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 type databaseCollector struct {
 	pool                           *pgxpool.Pool
 	orders, unpublished, stock, up *prometheus.Desc
+	lockWaiters, oldestLockWait    *prometheus.Desc
 }
 
 func newDatabaseCollector(pool *pgxpool.Pool) *databaseCollector {
 	return &databaseCollector{pool: pool,
-		orders:      prometheus.NewDesc("flashcart_orders", "Persisted orders by current status.", []string{"status"}, nil),
-		unpublished: prometheus.NewDesc("flashcart_unpublished_orders", "Orders without a recorded Kafka publication acknowledgment.", nil, nil),
-		stock:       prometheus.NewDesc("flashcart_inventory_available", "Units available per product.", []string{"product_id"}, nil),
-		up:          prometheus.NewDesc("flashcart_database_metrics_up", "Whether the database metrics snapshot succeeded.", nil, nil),
+		orders:         prometheus.NewDesc("flashcart_orders", "Persisted orders by current status.", []string{"status"}, nil),
+		unpublished:    prometheus.NewDesc("flashcart_unpublished_orders", "Orders without a recorded Kafka publication acknowledgment.", nil, nil),
+		stock:          prometheus.NewDesc("flashcart_inventory_available", "Units available per product.", []string{"product_id"}, nil),
+		up:             prometheus.NewDesc("flashcart_database_metrics_up", "Whether the database metrics snapshot succeeded.", nil, nil),
+		lockWaiters:    prometheus.NewDesc("flashcart_postgres_consumer_lock_waiters", "Consumer sessions currently waiting for a PostgreSQL lock.", nil, nil),
+		oldestLockWait: prometheus.NewDesc("flashcart_postgres_consumer_oldest_lock_wait_seconds", "Age of the oldest current PostgreSQL lock wait among consumer sessions.", nil, nil),
 	}
 }
 func (c *databaseCollector) Describe(ch chan<- *prometheus.Desc) {
@@ -101,6 +104,8 @@ func (c *databaseCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.unpublished
 	ch <- c.stock
 	ch <- c.up
+	ch <- c.lockWaiters
+	ch <- c.oldestLockWait
 }
 func (c *databaseCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -112,6 +117,17 @@ func (c *databaseCollector) Collect(ch chan<- prometheus.Metric) {
 		count(*) FILTER (WHERE status = 'rejected'),
 		count(*) FILTER (WHERE published_at IS NULL)
 		FROM orders`).Scan(&pending, &reserved, &rejected, &unpublished)
+	if err != nil {
+		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
+		return
+	}
+	// Sample all replicas once here. A wait can be on a transaction ID, even for a row update.
+	var waiters, oldestWait float64
+	err = c.pool.QueryRow(ctx, `SELECT count(DISTINCT l.pid),
+		coalesce(extract(epoch FROM clock_timestamp() - min(l.waitstart)), 0)::float8
+		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE NOT l.granted AND a.datname = current_database()
+		  AND a.application_name = 'flashcart-consumer'`).Scan(&waiters, &oldestWait)
 	if err != nil {
 		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
 		return
@@ -141,6 +157,8 @@ func (c *databaseCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, reserved, "reserved")
 	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, rejected, "rejected")
 	ch <- prometheus.MustNewConstMetric(c.unpublished, prometheus.GaugeValue, unpublished)
+	ch <- prometheus.MustNewConstMetric(c.lockWaiters, prometheus.GaugeValue, waiters)
+	ch <- prometheus.MustNewConstMetric(c.oldestLockWait, prometheus.GaugeValue, oldestWait)
 	for _, metric := range stock {
 		ch <- metric
 	}

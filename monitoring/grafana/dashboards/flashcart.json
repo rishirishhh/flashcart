@@ -2,7 +2,7 @@
   "uid": "flashcart",
   "title": "Flashcart \u2014 Orders & Kafka",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "timezone": "browser",
   "tags": [
@@ -26,7 +26,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "**POST /orders \u2192 saved pending \u2192 published to Kafka \u2192 inventory reserved or rejected \u2192 Kafka offset committed**\n\nRun `python3 scripts/load_test.py --orders 1000 --users 50` from the project folder. It creates a separate test product and keeps its results visible here. Refresh: **5 seconds**. POST latency measures acceptance, not final reservation. Kafka lag is the gap between stored records and committed consumer progress. No lag samples before the group has committed is normal."
+        "content": "**POST /orders \u2192 saved pending \u2192 published to Kafka \u2192 inventory reserved or rejected \u2192 Kafka offset committed**\n\nCompare Kafka lag with the consumer timings below. Each load test clears the local inventory, orders and reservations. The dashboard refreshes every five seconds."
       }
     },
     {
@@ -725,6 +725,382 @@
                 "value": null
               }
             ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "title": "Consumer throughput",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Committed records per second per worker and across the group. Redeliveries count again.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(flashcart_consumer_messages_total{job=\"flashcart-consumer\"}[$__rate_interval]))",
+          "legendFormat": "Group"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(flashcart_consumer_messages_total{job=\"flashcart-consumer\"}[$__rate_interval])",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "title": "Mean time per attempt",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 30,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Weighted across replicas. Processing includes connection acquisition and database work. Commit measures the synchronous Kafka call. Both exclude retry sleeps.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(flashcart_consumer_processing_duration_seconds_sum{job=\"flashcart-consumer\"}[$__rate_interval])) / sum(rate(flashcart_consumer_processing_duration_seconds_count{job=\"flashcart-consumer\"}[$__rate_interval]))",
+          "legendFormat": "Order processing"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(flashcart_consumer_commit_duration_seconds_sum{job=\"flashcart-consumer\"}[$__rate_interval])) / sum(rate(flashcart_consumer_commit_duration_seconds_count{job=\"flashcart-consumer\"}[$__rate_interval]))",
+          "legendFormat": "Offset commit"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "title": "Consumer retries per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 30,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Additional attempts after backoff. Insufficient stock is a completed decision.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(flashcart_consumer_processing_retries_total{job=\"flashcart-consumer\"}[$__rate_interval]))",
+          "legendFormat": "Order processing"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(flashcart_consumer_commit_retries_total{job=\"flashcart-consumer\"}[$__rate_interval]))",
+          "legendFormat": "Offset commit"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "title": "Order processing latency",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 38,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Estimated percentiles of all attempts across replicas, including failed calls. Idle windows have no observations.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(flashcart_consumer_processing_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(flashcart_consumer_processing_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(flashcart_consumer_processing_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "title": "Kafka offset commit latency",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 38,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Estimated percentiles of all attempts across replicas, including failed calls. Idle windows have no observations.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "title": "Consumer scrape health",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 46,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "The number of healthy and discovered consumer endpoints. Compare with the intended replica count.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(up{job=\"flashcart-consumer\"}) or vector(0)",
+          "legendFormat": "Healthy"
+        },
+        {
+          "refId": "B",
+          "expr": "count(up{job=\"flashcart-consumer\"}) or vector(0)",
+          "legendFormat": "Discovered"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "title": "Consumers waiting on PostgreSQL locks",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 46,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Blocked consumer database sessions at scrape time. Brief waits between samples can go unseen.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flashcart_postgres_consumer_lock_waiters{job=\"flashcart\"}",
+          "legendFormat": "Waiting sessions"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "title": "Oldest active PostgreSQL lock wait",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 46,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Age of the oldest active lock request among consumer sessions. A zero means no wait was observed at scrape time.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flashcart_postgres_consumer_oldest_lock_wait_seconds{job=\"flashcart\"}",
+          "legendFormat": "Oldest wait"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
           }
         },
         "overrides": []

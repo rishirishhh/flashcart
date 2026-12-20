@@ -313,19 +313,46 @@ Open http://localhost:3000/d/flashcart and keep the five-second refresh enabled.
 | Kafka records per partition | Where published traffic is landing |
 | API, database-metrics, and exporter health | Whether the measurements themselves are available |
 
-The dashboard shows persisted totals across runs. Compare changes during a test rather than expecting all totals to start at zero.
+The order and inventory panels reflect the current database. Prometheus keeps earlier samples after a load test clears the database. Worker counters reset when a process restarts.
 
 Prometheus samples periodically, and rate panels smooth traffic across a time window. Very short bursts may not show their exact instantaneous peak. Grafana's histogram-based p95 is an estimate; the load script computes its client latency percentiles from individual measurements.
 
 These are metrics dashboards. Distributed tracing and centralized log search are not part of the current setup.
 
+### Checkpoint 9 — Where does the consumer spend its time?
+
+Start three workers with `docker compose up -d --build --wait --scale consumer=3`. In [Prometheus targets](http://localhost:9090/targets), look for three healthy `flashcart-consumer` endpoints. Prometheus resolves the Compose service name every five seconds and scrapes each container's internal port 9091. Allow two scrapes before sending a burst so the rate graphs have a baseline.
+
+Open [Flashcart in Grafana](http://localhost:3000/d/flashcart) and scroll below the partition graphs.
+
+| Panel | How to interpret it |
+| --- | --- |
+| Consumer scrape health | Compare discovered and healthy endpoints with the intended replica count. An idle replica can still be healthy. |
+| Consumer throughput | Counts records after both processing and offset commit succeed. Replays count again. Compare the group rate and individual workers with lag per partition. |
+| Mean time per attempt | Compares `store.Process` (including pool acquisition, SQL and the transaction) with `reader.CommitMessages` (waiting for Kafka to acknowledge the offset). The means use the total recorded time divided by the number of attempts across all workers. |
+| Order processing latency and Kafka offset commit latency | p50, p95 and p99 come from histogram buckets across replicas. Failed attempts count. Idle windows have no percentiles. Fetching, decoding and retry backoff fall outside both timers. |
+| Consumer retries per second | Tracks extra processing and offset commit attempts independently. A rejection for insufficient stock counts as a completed business decision. |
+| Consumers waiting on PostgreSQL locks and oldest active PostgreSQL lock wait | The API samples blocked sessions tagged `flashcart-consumer` and the age of their oldest current wait. A short wait can start and end between scrapes. |
+
+For a local comparison, I used 5,000 orders, 100 clients, 500 total units and three consumers per run. I took the change in each histogram's sum and count between the idle baseline and the first scrape covering all 5,000 commits.
+
+| Products | Mean processing | Mean offset commit | Time until all decisions observed |
+| ---: | ---: | ---: | ---: |
+| 1 | 1.67 ms | 6.37 ms | 14.78 s |
+| 10 | 1.58 ms | 6.13 ms | 14.62 s |
+| 100 | 1.70 ms | 6.27 ms | 14.68 s |
+
+Each run produced 500 reservations, 4,500 rejections and zero retries. Synchronous offset commits took about 79% of the time inside the two calls. Workers ran concurrently, so their summed time exceeds the elapsed time. The script polls PostgreSQL for decisions, which can finish before the last Kafka offset commit.
+
 ## Run a load scenario
+
+**Every run clears all local Flashcart orders, reservations and inventory, including manual orders and the seeded `keyboard` product.** Wait for the previous run to finish and Kafka consumer lag to reach zero before starting another run. Kafka offsets, monitoring history and saved JSON reports persist across runs.
 
 ```bash
 python3 scripts/load_test.py --orders 1000 --users 50
 ```
 
-The script creates a separate `loadtest_...` product with 100 units, then submits 1,000 one-unit orders with up to 50 concurrent clients. Existing products, including `keyboard`, are left unchanged.
+The script resets the tables and seeds the new inventory in one transaction. By default it creates one `loadtest_...` product with 100 units, then submits 1,000 one-unit orders with up to 50 concurrent clients. Use `--products` to split stock and orders across multiple products.
 
 Expected final state for that product:
 
@@ -399,6 +426,7 @@ internal/orders/store.go         Order persistence and lifecycle transaction
 internal/inventory/reserve.go    Reservation rules and stock deduction
 internal/messaging/workers.go    Kafka publication, consumption, and commits
 internal/telemetry/metrics.go    HTTP and database metrics
+internal/telemetry/consumer.go   Consumer throughput, retries and timing histograms
 db/init/                       Schema and seed SQL
 monitoring/                     Prometheus and Grafana configuration
 scripts/test_order_flow.py      Isolated end-to-end correctness test
@@ -423,11 +451,12 @@ Once the API has prepared the database, start `go run ./cmd/producer` and `go ru
 | --- | --- |
 | `DATABASE_URL` | `postgres://flashcart:flashcart_local@localhost:5432/flashcart?sslmode=disable` |
 | `HTTP_ADDR` | `127.0.0.1:8080` |
+| `CONSUMER_METRICS_ADDR` | `127.0.0.1:9091` |
 | `KAFKA_BROKER` | `localhost:9092` |
 | `KAFKA_TOPIC` | `flashcart.orders.v1` |
 | `KAFKA_GROUP` | `flashcart-inventory-v1` |
 
-The provisioned Prometheus configuration targets the Compose API service. For the ready-to-use dashboard, run the app through Compose.
+The provisioned Prometheus configuration targets Compose services. For direct host runs, set a different `CONSUMER_METRICS_ADDR` for each worker and start it with `PGAPPNAME=flashcart-consumer` so the lock gauges recognize its database sessions. Inspect the first worker at `http://127.0.0.1:9091/metrics`.
 
 ## Scope and next experiments
 

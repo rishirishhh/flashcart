@@ -2,14 +2,21 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"time"
 
 	"flashcart/internal/app"
 	"flashcart/internal/messaging"
 	"flashcart/internal/orders"
+	"flashcart/internal/telemetry"
+
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/segmentio/kafka-go"
+	"golang.org/x/sync/errgroup"
 )
 
 func main() { app.Main(run) }
@@ -29,6 +36,30 @@ func run(ctx context.Context, pool *pgxpool.Pool) error {
 		StartOffset: kafka.FirstOffset, CommitInterval: 0, MinBytes: 1, MaxBytes: 1e6,
 	})
 	defer reader.Close()
-	log.Printf("Consuming %s group=%s", topic, reader.Config().GroupID)
-	return messaging.Consume(ctx, store, reader)
+
+	registry := prometheus.NewRegistry()
+	metrics := telemetry.NewConsumerMetrics(registry)
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+	server := &http.Server{
+		Addr:              app.Env("CONSUMER_METRICS_ADDR", "127.0.0.1:9091"),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+	}
+
+	group, ctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		err := server.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	})
+	group.Go(func() error {
+		defer server.Close()
+		return messaging.Consume(ctx, store, reader, metrics)
+	})
+	log.Printf("Consuming %s group=%s metrics=%s/metrics", topic, reader.Config().GroupID, server.Addr)
+	return group.Wait()
 }

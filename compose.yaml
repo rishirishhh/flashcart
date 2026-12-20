@@ -54,7 +54,7 @@ services:
     build: .
     command: ["/app/producer"]
     stop_grace_period: 30s
-    environment:
+    environment: &worker-env
       DATABASE_URL: postgres://flashcart:flashcart_local@postgres:5432/flashcart?sslmode=disable
       KAFKA_BROKER: kafka:29092
     depends_on:
@@ -66,6 +66,10 @@ services:
   consumer:
     <<: *worker
     command: ["/app/consumer"]
+    environment:
+      <<: *worker-env
+      CONSUMER_METRICS_ADDR: ":9091"
+      PGAPPNAME: flashcart-consumer
 
   postgres:
     image: postgres:17
