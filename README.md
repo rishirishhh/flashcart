@@ -328,8 +328,8 @@ Open [Flashcart in Grafana](http://localhost:3000/d/flashcart) and scroll below 
 | Panel | How to interpret it |
 | --- | --- |
 | Consumer scrape health | Compare discovered and healthy endpoints with the intended replica count. An idle replica can still be healthy. |
-| Consumer throughput | Counts records after both processing and offset commit succeed. Replays count again. Compare the group rate and individual workers with lag per partition. |
-| Mean time per attempt | Compares `store.Process` (including pool acquisition, SQL and the transaction) with `reader.CommitMessages` (waiting for Kafka to acknowledge the offset). The means use the total recorded time divided by the number of attempts across all workers. |
+| Consumer throughput | Counts records after successful processing, before offset submission. Replays count again. Compare the group rate and individual workers with lag per partition. |
+| Mean time per attempt | Compares `store.Process` (including pool acquisition, SQL and the transaction) with `reader.CommitMessages`. Synchronous mode waits for Kafka acknowledgment. Periodic mode measures local queue submission. The means use the total recorded time divided by the number of attempts across all workers. |
 | Order processing latency and Kafka offset commit latency | p50, p95 and p99 come from histogram buckets across replicas. Failed attempts count. Idle windows have no percentiles. Fetching, decoding and retry backoff fall outside both timers. |
 | Consumer retries per second | Tracks extra processing and offset commit attempts independently. A rejection for insufficient stock counts as a completed business decision. |
 | Consumers waiting on PostgreSQL locks and oldest active PostgreSQL lock wait | The API samples blocked sessions tagged `flashcart-consumer` and the age of their oldest current wait. A short wait can start and end between scrapes. |
@@ -343,6 +343,10 @@ For a local comparison, I used 5,000 orders, 100 clients, 500 total units and th
 | 100 | 1.70 ms | 6.27 ms | 14.68 s |
 
 Each run produced 500 reservations, 4,500 rejections and zero retries. Synchronous offset commits took about 79% of the time inside the two calls. Workers ran concurrently, so their summed time exceeds the elapsed time. The script polls PostgreSQL for decisions, which can finish before the last Kafka offset commit.
+
+### Checkpoint 10 — Offset commit intervals
+
+Run `KAFKA_COMMIT_INTERVAL=100ms docker compose up -d --build --scale consumer=3` to enable periodic commits. Use `0` for synchronous commits. The **Kafka commit interval by consumer** panel displays each replica’s setting. Compare throughput with consumer lag to see how far Kafka’s recorded progress trails processing. Application retry counters cover errors returned to the caller. Check `docker compose logs consumer` for background commit failures.
 
 ## Run a load scenario
 
@@ -451,6 +455,7 @@ Once the API has prepared the database, start `go run ./cmd/producer` and `go ru
 | --- | --- |
 | `DATABASE_URL` | `postgres://flashcart:flashcart_local@localhost:5432/flashcart?sslmode=disable` |
 | `HTTP_ADDR` | `127.0.0.1:8080` |
+| `KAFKA_COMMIT_INTERVAL` | `0` (synchronous) |
 | `CONSUMER_METRICS_ADDR` | `127.0.0.1:9091` |
 | `KAFKA_BROKER` | `localhost:9092` |
 | `KAFKA_TOPIC` | `flashcart.orders.v1` |

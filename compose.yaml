@@ -22,7 +22,11 @@ services:
     image: prom/prometheus:v3.17.0
     ports:
       - "127.0.0.1:9090:9090"
-    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    command:
+      [
+        "--config.file=/etc/prometheus/prometheus.yml",
+        "--storage.tsdb.retention.time=7d",
+      ]
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -70,6 +74,7 @@ services:
       <<: *worker-env
       CONSUMER_METRICS_ADDR: ":9091"
       PGAPPNAME: flashcart-consumer
+      KAFKA_COMMIT_INTERVAL: "${KAFKA_COMMIT_INTERVAL:-0}"
 
   postgres:
     image: postgres:17
@@ -121,7 +126,14 @@ services:
     volumes:
       - kafka-data:/tmp/kraft-combined-logs
     healthcheck:
-      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      test:
+        [
+          "CMD",
+          "/opt/kafka/bin/kafka-topics.sh",
+          "--bootstrap-server",
+          "localhost:9092",
+          "--list",
+        ]
       interval: 10s
       timeout: 10s
       retries: 12

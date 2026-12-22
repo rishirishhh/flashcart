@@ -36,7 +36,7 @@ def wait_for_metric(base, name, minimum):
         with urllib.request.urlopen(base + '/metrics', timeout=5) as response:
             samples = response.read().decode().splitlines()
         for line in samples:
-            if line.startswith(name + ' ') and float(line.split()[1]) >= minimum:
+            if line.partition(' ')[0].partition('{')[0] == name and float(line.split()[1]) >= minimum:
                 return
         time.sleep(.1)
     raise AssertionError(f'{name} did not reach {minimum}')

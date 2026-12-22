@@ -2,7 +2,7 @@
   "uid": "flashcart",
   "title": "Flashcart \u2014 Orders & Kafka",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "5s",
   "timezone": "browser",
   "tags": [
@@ -753,7 +753,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Committed records per second per worker and across the group. Redeliveries count again.",
+      "description": "Records processed successfully before offset submission. Redeliveries count again.",
       "targets": [
         {
           "refId": "A",
@@ -800,7 +800,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Weighted across replicas. Processing includes connection acquisition and database work. Commit measures the synchronous Kafka call. Both exclude retry sleeps.",
+      "description": "Synchronous calls include Kafka acknowledgment. Periodic calls measure submission to the local queue. Processing includes connection acquisition and database work.",
       "targets": [
         {
           "refId": "A",
@@ -809,8 +809,8 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(flashcart_consumer_commit_duration_seconds_sum{job=\"flashcart-consumer\"}[$__rate_interval])) / sum(rate(flashcart_consumer_commit_duration_seconds_count{job=\"flashcart-consumer\"}[$__rate_interval]))",
-          "legendFormat": "Offset commit"
+          "expr": "sum by (mode) (rate(flashcart_consumer_commit_duration_seconds_sum{job=\"flashcart-consumer\"}[$__rate_interval])) / sum by (mode) (rate(flashcart_consumer_commit_duration_seconds_count{job=\"flashcart-consumer\"}[$__rate_interval]))",
+          "legendFormat": "Commit call \u00b7 {{mode}}"
         }
       ],
       "fieldConfig": {
@@ -847,7 +847,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Additional attempts after backoff. Insufficient stock is a completed decision.",
+      "description": "Application retries after backoff. Background Kafka commit failures appear in consumer logs.",
       "targets": [
         {
           "refId": "A",
@@ -857,7 +857,7 @@
         {
           "refId": "B",
           "expr": "sum(rate(flashcart_consumer_commit_retries_total{job=\"flashcart-consumer\"}[$__rate_interval]))",
-          "legendFormat": "Offset commit"
+          "legendFormat": "Commit call"
         }
       ],
       "fieldConfig": {
@@ -934,7 +934,7 @@
     },
     {
       "id": 20,
-      "title": "Kafka offset commit latency",
+      "title": "Kafka CommitMessages call latency",
       "type": "timeseries",
       "gridPos": {
         "x": 12,
@@ -946,22 +946,22 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Estimated percentiles of all attempts across replicas, including failed calls. Idle windows have no observations.",
+      "description": "Synchronous calls include the broker acknowledgment. Periodic calls end when the client queues the offset. Check Kafka lag for broker progress.",
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
-          "legendFormat": "p50"
+          "expr": "histogram_quantile(0.5, sum by (le, mode) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p50 \u00b7 {{mode}}"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
-          "legendFormat": "p95"
+          "expr": "histogram_quantile(0.95, sum by (le, mode) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p95 \u00b7 {{mode}}"
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
-          "legendFormat": "p99"
+          "expr": "histogram_quantile(0.99, sum by (le, mode) (rate(flashcart_consumer_commit_duration_seconds_bucket{job=\"flashcart-consumer\"}[$__rate_interval])))",
+          "legendFormat": "p99 \u00b7 {{mode}}"
         }
       ],
       "fieldConfig": {
@@ -1093,6 +1093,48 @@
           "refId": "A",
           "expr": "flashcart_postgres_consumer_oldest_lock_wait_seconds{job=\"flashcart\"}",
           "legendFormat": "Oldest wait"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 24,
+      "title": "Kafka commit interval by consumer",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 24,
+        "h": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Zero means synchronous. Positive values set the periodic commit interval.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flashcart_consumer_commit_interval_seconds{job=\"flashcart-consumer\"}",
+          "legendFormat": "{{instance}} \u00b7 {{mode}}"
         }
       ],
       "fieldConfig": {

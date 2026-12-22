@@ -149,6 +149,7 @@ func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader, met
 			}
 			metrics.ProcessingRetries.Inc()
 		}
+		metrics.MessagesTotal.Inc()
 		for {
 			commitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			start := time.Now()
@@ -156,7 +157,6 @@ func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader, met
 			metrics.CommitDuration.Observe(time.Since(start).Seconds())
 			cancel()
 			if err == nil {
-				metrics.MessagesTotal.Inc()
 				break
 			}
 			if ctx.Err() != nil {
