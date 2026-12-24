@@ -52,6 +52,9 @@ func TestOrderLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := NewStore(pool)
+	if _, err := store.Get(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing order returned %v", err)
+	}
 	if _, err := store.Create(ctx, "keyboard", 0); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
@@ -160,5 +163,17 @@ func TestOrderLifecycle(t *testing.T) {
 	rejected, _ = store.Get(ctx, second.ID)
 	if rejected.Status != "rejected" {
 		t.Fatal(rejected)
+	}
+
+	// Both orders have decisions, but only the first publication was acknowledged.
+	counts, err := store.queries.OrderCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Pending != 0 || counts.Reserved != 1 || counts.Rejected != 1 || counts.Unpublished != 1 {
+		t.Fatalf("unexpected order metrics: %+v", counts)
+	}
+	if _, err := store.queries.ConsumerLockWaits(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

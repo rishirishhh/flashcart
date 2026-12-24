@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"flashcart/internal/dbsql"
 	"flashcart/internal/events"
 	"flashcart/internal/inventory"
 
@@ -38,19 +39,27 @@ type Item struct {
 	Available int    `json:"available"`
 }
 
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool    *pgxpool.Pool
+	queries *dbsql.Queries
+}
 
-func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+func NewStore(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, queries: dbsql.New(pool)}
+}
 
-const columns = `order_id,event_id,product_id,quantity,status,reason,created_at,updated_at`
-
-func readOrder(row pgx.Row) (Order, error) {
-	var o Order
-	err := row.Scan(&o.ID, &o.EventID, &o.ProductID, &o.Quantity, &o.Status, &o.Reason, &o.CreatedAt, &o.UpdatedAt)
+func toOrder(row dbsql.Order, err error) (Order, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
-		return o, ErrNotFound
+		return Order{}, ErrNotFound
 	}
-	return o, err
+	if err != nil {
+		return Order{}, err
+	}
+	return Order{
+		ID: row.OrderID, EventID: row.EventID, ProductID: row.ProductID,
+		Quantity: int(row.Quantity), Status: row.Status, Reason: row.Reason,
+		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}, nil
 }
 
 func (s *Store) Create(ctx context.Context, product string, quantity int) (Order, error) {
@@ -59,8 +68,10 @@ func (s *Store) Create(ctx context.Context, product string, quantity int) (Order
 	}
 	// The pending row is also the durable publication backlog. A Kafka outage
 	// cannot strand an accepted order in memory: the publisher retries this row.
-	o, err := readOrder(s.pool.QueryRow(ctx, `INSERT INTO orders(order_id,event_id,product_id,quantity)
- VALUES($1,$2,$3,$4) RETURNING `+columns, "order_"+rand.Text(), "evt_"+rand.Text(), product, quantity))
+	o, err := toOrder(s.queries.CreateOrder(ctx, dbsql.CreateOrderParams{
+		OrderID: "order_" + rand.Text(), EventID: "evt_" + rand.Text(),
+		ProductID: product, Quantity: int32(quantity),
+	}))
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "orders_product_id_fkey" {
 		return Order{}, ErrProductNotFound
@@ -69,56 +80,48 @@ func (s *Store) Create(ctx context.Context, product string, quantity int) (Order
 }
 
 func (s *Store) Get(ctx context.Context, id string) (Order, error) {
-	return readOrder(s.pool.QueryRow(ctx, `SELECT `+columns+` FROM orders WHERE order_id=$1`, id))
+	return toOrder(s.queries.GetOrder(ctx, id))
 }
 
 func (s *Store) Inventory(ctx context.Context) ([]Item, error) {
-	rows, err := s.pool.Query(ctx, `SELECT product_id,available FROM inventory ORDER BY product_id`)
+	rows, err := s.queries.ListInventory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	items := []Item{}
-	for rows.Next() {
-		var item Item
-		if err := rows.Scan(&item.ProductID, &item.Available); err != nil {
-			return nil, err
-		}
-		items = append(items, item)
+	items := make([]Item, len(rows))
+	for i, row := range rows {
+		items[i] = Item{ProductID: row.ProductID, Available: int(row.Available)}
 	}
-	return items, rows.Err()
+	return items, nil
 }
 
 func (s *Store) Unpublished(ctx context.Context) ([]events.OrderPlaced, error) {
-	rows, err := s.pool.Query(ctx, `SELECT event_id,order_id,product_id,quantity,created_at
- FROM orders WHERE published_at IS NULL ORDER BY created_at LIMIT 100`)
+	rows, err := s.queries.ListUnpublished(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	batch := []events.OrderPlaced{}
-	for rows.Next() {
-		e := events.OrderPlaced{EventType: "order.placed", SchemaVersion: 1}
-		if err := rows.Scan(&e.EventID, &e.Data.OrderID, &e.Data.ProductID, &e.Data.Quantity, &e.OccurredAt); err != nil {
-			return nil, err
+	batch := make([]events.OrderPlaced, len(rows))
+	for i, row := range rows {
+		batch[i] = events.OrderPlaced{
+			EventID: row.EventID, EventType: "order.placed", SchemaVersion: 1,
+			OccurredAt: row.CreatedAt,
+			Data: events.OrderData{
+				OrderID: row.OrderID, ProductID: row.ProductID, Quantity: int(row.Quantity),
+			},
 		}
-		batch = append(batch, e)
 	}
-	return batch, rows.Err()
+	return batch, nil
 }
 
 func (s *Store) MarkPublished(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE orders SET published_at=now() WHERE order_id=$1 AND published_at IS NULL`, id)
-	return err
+	return s.MarkBulkPublished(ctx, []string{id})
 }
 
-func (s *Store) MarkBulkPublished(ctx context.Context, orderIds []string) error {
-	if len(orderIds) == 0 {
+func (s *Store) MarkBulkPublished(ctx context.Context, orderIDs []string) error {
+	if len(orderIDs) == 0 {
 		return nil
 	}
-
-	_, err := s.pool.Exec(ctx, `UPDATE orders SET published_at = NOW() WHERE order_id = ANY($1::text[]) AND published_at IS NULL`, orderIds)
-	return err
+	return s.queries.MarkPublished(ctx, orderIDs)
 }
 
 func (s *Store) Process(ctx context.Context, e events.OrderPlaced) error {
@@ -132,7 +135,8 @@ func (s *Store) Process(ctx context.Context, e events.OrderPlaced) error {
 		_ = tx.Rollback(cleanup)
 	}()
 	// Lock the order so concurrent delivery cannot change a completed decision.
-	order, err := readOrder(tx.QueryRow(ctx, `SELECT `+columns+` FROM orders WHERE order_id=$1 FOR UPDATE`, e.Data.OrderID))
+	q := s.queries.WithTx(tx)
+	order, err := toOrder(q.LockOrder(ctx, e.Data.OrderID))
 	if err != nil {
 		return err
 	}
@@ -154,7 +158,9 @@ func (s *Store) Process(ctx context.Context, e events.OrderPlaced) error {
 	default:
 		return fmt.Errorf("unexpected reservation result %q", result)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE orders SET status=$2,reason=$3,updated_at=now() WHERE order_id=$1`, order.ID, status, reason); err != nil {
+	if err := q.SetOrderDecision(ctx, dbsql.SetOrderDecisionParams{
+		OrderID: order.ID, Status: status, Reason: reason,
+	}); err != nil {
 		return err
 	}
 	// Reservation, stock deduction, and final API status become durable together.

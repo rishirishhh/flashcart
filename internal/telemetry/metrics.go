@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"flashcart/internal/dbsql"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -84,13 +86,13 @@ func (w *statusWriter) Write(body []byte) (int, error) {
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 type databaseCollector struct {
-	pool                           *pgxpool.Pool
+	queries                        *dbsql.Queries
 	orders, unpublished, stock, up *prometheus.Desc
 	lockWaiters, oldestLockWait    *prometheus.Desc
 }
 
 func newDatabaseCollector(pool *pgxpool.Pool) *databaseCollector {
-	return &databaseCollector{pool: pool,
+	return &databaseCollector{queries: dbsql.New(pool),
 		orders:         prometheus.NewDesc("flashcart_orders", "Persisted orders by current status.", []string{"status"}, nil),
 		unpublished:    prometheus.NewDesc("flashcart_unpublished_orders", "Orders without a recorded Kafka publication acknowledgment.", nil, nil),
 		stock:          prometheus.NewDesc("flashcart_inventory_available", "Units available per product.", []string{"product_id"}, nil),
@@ -110,56 +112,30 @@ func (c *databaseCollector) Describe(ch chan<- *prometheus.Desc) {
 func (c *databaseCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	var pending, reserved, rejected, unpublished float64
-	err := c.pool.QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE status = 'pending'),
-		count(*) FILTER (WHERE status = 'reserved'),
-		count(*) FILTER (WHERE status = 'rejected'),
-		count(*) FILTER (WHERE published_at IS NULL)
-		FROM orders`).Scan(&pending, &reserved, &rejected, &unpublished)
+	counts, err := c.queries.OrderCounts(ctx)
 	if err != nil {
 		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
 		return
 	}
 	// Sample all replicas once here. A wait can be on a transaction ID, even for a row update.
-	var waiters, oldestWait float64
-	err = c.pool.QueryRow(ctx, `SELECT count(DISTINCT l.pid),
-		coalesce(extract(epoch FROM clock_timestamp() - min(l.waitstart)), 0)::float8
-		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-		WHERE NOT l.granted AND a.datname = current_database()
-		  AND a.application_name = 'flashcart-consumer'`).Scan(&waiters, &oldestWait)
+	locks, err := c.queries.ConsumerLockWaits(ctx)
 	if err != nil {
 		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
 		return
 	}
-	rows, err := c.pool.Query(ctx, `SELECT product_id,available FROM inventory ORDER BY product_id`)
+	items, err := c.queries.ListInventory(ctx)
 	if err != nil {
-		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
-		return
-	}
-	defer rows.Close()
-	stock := []prometheus.Metric{}
-	for rows.Next() {
-		var product string
-		var available float64
-		if err := rows.Scan(&product, &available); err != nil {
-			ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
-			return
-		}
-		stock = append(stock, prometheus.MustNewConstMetric(c.stock, prometheus.GaugeValue, available, product))
-	}
-	if rows.Err() != nil {
 		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0)
 		return
 	}
 	ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 1)
-	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, pending, "pending")
-	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, reserved, "reserved")
-	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, rejected, "rejected")
-	ch <- prometheus.MustNewConstMetric(c.unpublished, prometheus.GaugeValue, unpublished)
-	ch <- prometheus.MustNewConstMetric(c.lockWaiters, prometheus.GaugeValue, waiters)
-	ch <- prometheus.MustNewConstMetric(c.oldestLockWait, prometheus.GaugeValue, oldestWait)
-	for _, metric := range stock {
-		ch <- metric
+	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, float64(counts.Pending), "pending")
+	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, float64(counts.Reserved), "reserved")
+	ch <- prometheus.MustNewConstMetric(c.orders, prometheus.GaugeValue, float64(counts.Rejected), "rejected")
+	ch <- prometheus.MustNewConstMetric(c.unpublished, prometheus.GaugeValue, float64(counts.Unpublished))
+	ch <- prometheus.MustNewConstMetric(c.lockWaiters, prometheus.GaugeValue, float64(locks.Waiters))
+	ch <- prometheus.MustNewConstMetric(c.oldestLockWait, prometheus.GaugeValue, locks.OldestWait)
+	for _, item := range items {
+		ch <- prometheus.MustNewConstMetric(c.stock, prometheus.GaugeValue, float64(item.Available), item.ProductID)
 	}
 }

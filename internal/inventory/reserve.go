@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"flashcart/internal/dbsql"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,8 +71,10 @@ func reserve(ctx context.Context, begin func(context.Context) (pgx.Tx, error), o
 	}()
 
 	// 2. The primary key arbitrates concurrent attempts for the same order.
-	inserted, err := tx.Exec(ctx, `INSERT INTO reservations (order_id, product_id, quantity)
- VALUES ($1, $2, $3) ON CONFLICT (order_id) DO NOTHING`, orderID, productID, quantity)
+	q := dbsql.New(tx)
+	inserted, err := q.InsertReservation(ctx, dbsql.InsertReservationParams{
+		OrderID: orderID, ProductID: productID, Quantity: int32(quantity),
+	})
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "reservations_product_id_fkey" {
@@ -78,25 +82,25 @@ func reserve(ctx context.Context, begin func(context.Context) (pgx.Tx, error), o
 		}
 		return "", fmt.Errorf("insert reservation: %w", err)
 	}
-	if inserted.RowsAffected() == 0 {
-		var existingProduct string
-		var existingQuantity int
-		if err := tx.QueryRow(ctx, `SELECT product_id, quantity FROM reservations WHERE order_id = $1`, orderID).Scan(&existingProduct, &existingQuantity); err != nil {
+	if inserted == 0 {
+		existing, err := q.GetReservation(ctx, orderID)
+		if err != nil {
 			return "", fmt.Errorf("read existing reservation: %w", err)
 		}
-		if existingProduct != productID || existingQuantity != quantity {
+		if existing.ProductID != productID || int(existing.Quantity) != quantity {
 			return "", fmt.Errorf("%w: %s", ErrOrderConflict, orderID)
 		}
 		return AlreadyReserved, nil // No writes; deferred rollback ends the transaction.
 	}
 
 	// 3. Check and subtract in one statement, not a read followed by a write.
-	updated, err := tx.Exec(ctx, `UPDATE inventory SET available = available - $1
- WHERE product_id = $2 AND available >= $1`, quantity, productID)
+	updated, err := q.DecreaseInventory(ctx, dbsql.DecreaseInventoryParams{
+		ProductID: productID, Quantity: int32(quantity),
+	})
 	if err != nil {
 		return "", fmt.Errorf("decrease inventory: %w", err)
 	}
-	if updated.RowsAffected() == 0 {
+	if updated == 0 {
 		return OutOfStock, nil // Deferred rollback removes the tentative reservation.
 	}
 

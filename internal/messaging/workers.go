@@ -170,6 +170,54 @@ func Consume(ctx context.Context, store *orders.Store, reader *kafka.Reader, met
 		}
 	}
 }
+
+func fetchBatch(ctx context.Context, reader *kafka.Reader, batchSize int, batchTimeout time.Duration) ([]kafka.Message, error) {
+	if batchSize <= 0 || batchTimeout <= 0 {
+		return nil, fmt.Errorf("invalid batch configuration")
+	}
+
+	messages := make([]kafka.Message, 0, batchSize)
+
+	// Wait for the first message
+	first, err := reader.FetchMessage(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	messages = append(messages, first)
+
+	// starting the batching timer
+	batchCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
+
+	// Collecting remaining messages.
+	for len(messages) < batchSize {
+		if batchCtx.Err() != nil {
+			break
+		}
+
+		message, err := reader.FetchMessage(batchCtx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			if errors.Is(err, context.DeadlineExceeded) {
+				break
+			}
+
+			return nil, err
+		}
+
+		messages = append(messages, message)
+	}
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	return messages, nil
+}
 func wait(ctx context.Context, duration time.Duration) bool {
 	timer := time.NewTimer(duration)
 	defer timer.Stop()

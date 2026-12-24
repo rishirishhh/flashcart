@@ -394,6 +394,18 @@ These are results from one local run, not throughput guarantees or a production 
 
 The useful result is not just a fast HTTP response: all accepted work reached a decision, and stock accounting remained correct.
 
+## Working with SQL
+
+The API, producer, consumer and database metrics use sqlc with pgx/v5. The generated Go files live in the repository, so building and running Flashcart only requires the existing dependencies.
+
+1. Edit a named query in `db/queries/`. sqlc reads the table definitions from `db/init/`.
+2. Run `make sqlc` from the repository root with sqlc v1.31.1 to regenerate and check the queries.
+3. Update the Go callers, run the tests and commit the SQL and generated files together. Regeneration leaves the running database unchanged.
+
+To trace a reservation, start with `DecreaseInventory` in `db/queries/inventory.sql`. Its `:execrows` annotation makes sqlc return the number of rows updated. If zero rows change, the reservation code rolls back the tentative insert and reports insufficient stock.
+
+Go owns transaction boundaries. In `Process`, `WithTx(tx)` binds the order lock and status update to the same pgx transaction. `ReserveInTx` runs the inventory queries inside a savepoint on that transaction. The outer commit makes the order decision and stock change durable together.
+
 ## Run the tests
 
 Unit tests:
@@ -432,6 +444,8 @@ internal/messaging/workers.go    Kafka publication, consumption, and commits
 internal/telemetry/metrics.go    HTTP and database metrics
 internal/telemetry/consumer.go   Consumer throughput, retries and timing histograms
 db/init/                       Schema and seed SQL
+db/queries/                    Named SQL queries for sqlc
+internal/dbsql/                Generated pgx/v5 methods and types
 monitoring/                     Prometheus and Grafana configuration
 scripts/test_order_flow.py      Isolated end-to-end correctness test
 scripts/load_test.py            Concurrent traffic and outcome checks
