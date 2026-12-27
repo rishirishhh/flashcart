@@ -125,6 +125,14 @@ func (s *Store) MarkBulkPublished(ctx context.Context, orderIDs []string) error 
 }
 
 func (s *Store) Process(ctx context.Context, e events.OrderPlaced) error {
+	return s.ProcessBatch(ctx, []events.OrderPlaced{e})
+}
+
+func (s *Store) ProcessBatch(ctx context.Context, batch []events.OrderPlaced) error {
+	if len(batch) == 0 {
+		return nil
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
@@ -134,22 +142,39 @@ func (s *Store) Process(ctx context.Context, e events.OrderPlaced) error {
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
-	// Lock the order so concurrent delivery cannot change a completed decision.
+
+	for i, event := range batch {
+		if err := s.processInTx(ctx, tx, event); err != nil {
+			return fmt.Errorf("process order %s at batch index %d: %w", event.Data.OrderID, i, err)
+		}
+	}
+
+	// Reservation, stock deduction, and final API status become durable together.
+	return tx.Commit(ctx)
+}
+
+func (s *Store) processInTx(
+	ctx context.Context, tx pgx.Tx, e events.OrderPlaced,
+) error {
 	q := s.queries.WithTx(tx)
 	order, err := toOrder(q.LockOrder(ctx, e.Data.OrderID))
 	if err != nil {
 		return err
 	}
+
 	if order.EventID != e.EventID || order.ProductID != e.Data.ProductID || order.Quantity != e.Data.Quantity {
 		return fmt.Errorf("event does not match stored order %s", order.ID)
 	}
+
 	if order.Status != "pending" {
 		return nil
 	}
+
 	result, err := inventory.ReserveInTx(ctx, tx, order.ID, order.ProductID, order.Quantity)
 	if err != nil {
 		return err
 	}
+
 	status, reason := "reserved", ""
 	switch result {
 	case inventory.Reserved, inventory.AlreadyReserved:
@@ -163,6 +188,6 @@ func (s *Store) Process(ctx context.Context, e events.OrderPlaced) error {
 	}); err != nil {
 		return err
 	}
-	// Reservation, stock deduction, and final API status become durable together.
-	return tx.Commit(ctx)
+
+	return nil
 }
